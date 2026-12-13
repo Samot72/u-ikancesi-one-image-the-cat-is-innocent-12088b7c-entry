@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: MIT
 """The Cat Is Innocent: one 1024x1024 picture to /output/entry.png.
 
-A ginger cat sits in perfect, prim composure -- eyes shut, paws together,
-chin up -- while a trail of muddy pawprints leads in a dead straight line
-from a tipped-over plant pot to its own front paws, and a single green
-leaf is still stuck to its ear. Drawn at 2x, downscaled, deterministic.
+A ginger cat sits in prim composure -- eyes shut, paws together, a halo
+of pure innocence -- while muddy pawprints lead from a tipped plant pot
+straight to its own muddy paw, a leaf still stuck to its ear.
+Pure standard library: own rasterizer and PNG encoder, deterministic.
 """
 
+import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw
-
-S = 2
-W = H = 1024 * S
+W = H = 1024
+px = bytearray(W * H * 3)
 INK = (52, 38, 32)
 WALL = (250, 231, 199)
 WALL2 = (244, 214, 170)
@@ -29,139 +30,191 @@ POT_D = (150, 62, 40)
 SOIL = (84, 56, 36)
 LEAF = (72, 160, 84)
 LEAF_D = (50, 128, 64)
+GOLD = (246, 196, 64)
 
 
-def b(x0, y0, x1, y1):
-    return [x0 * S, y0 * S, x1 * S, y1 * S]
+def put(x, y, c):
+    if 0 <= x < W and 0 <= y < H:
+        i = (y * W + x) * 3
+        px[i:i + 3] = bytes(c)
 
 
-def p(x, y):
-    return (x * S, y * S)
+def rect(x0, y0, x1, y1, c):
+    for y in range(max(0, y0), min(H, y1)):
+        row = y * W * 3
+        for x in range(max(0, x0), min(W, x1)):
+            i = row + x * 3
+            px[i:i + 3] = bytes(c)
 
 
-def paw(d, cx, cy, r, angle_up=True):
-    d.ellipse(b(cx - r, cy - r * 0.8, cx + r, cy + r * 0.8), fill=SOIL)
-    for dx, dy in ((-r * 1.1, -r * 1.2), (-r * 0.4, -r * 1.55),
-                   (r * 0.4, -r * 1.55), (r * 1.1, -r * 1.2)):
-        d.ellipse(b(cx + dx - r * 0.42, cy + dy - r * 0.42,
-                    cx + dx + r * 0.42, cy + dy + r * 0.42), fill=SOIL)
+def ellipse(cx, cy, rx, ry, c):
+    for y in range(int(cy - ry), int(cy + ry) + 1):
+        t = (y - cy) / ry
+        if abs(t) > 1:
+            continue
+        dx = rx * math.sqrt(1 - t * t)
+        rect(int(cx - dx), y, int(cx + dx) + 1, y + 1, c)
 
 
-def leaf(d, cx, cy, size, flip=1):
-    pts = [p(cx, cy), p(cx + flip * size * 0.7, cy - size * 0.55),
-           p(cx + flip * size * 1.5, cy - size * 0.35),
-           p(cx + flip * size * 0.8, cy + size * 0.25)]
-    d.polygon(pts, fill=LEAF)
-    d.line([p(cx, cy), p(cx + flip * size * 1.45, cy - size * 0.33)],
-           fill=LEAF_D, width=4 * S)
+def ring(cx, cy, rx, ry, width, c):
+    for y in range(int(cy - ry - width), int(cy + ry + width) + 1):
+        for x in range(int(cx - rx - width), int(cx + rx + width) + 1):
+            v = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2
+            if 0.82 < v < 1.22:
+                put(x, y, c)
+
+
+def polygon(points, c):
+    ys = [p[1] for p in points]
+    for y in range(min(ys), max(ys) + 1):
+        nodes = []
+        n = len(points)
+        for i in range(n):
+            x0, y0 = points[i]
+            x1, y1 = points[(i + 1) % n]
+            if (y0 <= y < y1) or (y1 <= y < y0):
+                nodes.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+        nodes.sort()
+        for i in range(0, len(nodes) - 1, 2):
+            rect(int(nodes[i]), y, int(nodes[i + 1]) + 1, y + 1, c)
+
+
+def line(x0, y0, x1, y1, width, c):
+    steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+    for s in range(steps + 1):
+        x = x0 + (x1 - x0) * s / steps
+        y = y0 + (y1 - y0) * s / steps
+        ellipse(x, y, width / 2, width / 2, c)
+
+
+def arc(cx, cy, rx, ry, a0, a1, width, c):
+    steps = 90
+    prev = None
+    for s in range(steps + 1):
+        a = math.radians(a0 + (a1 - a0) * s / steps)
+        pt = (cx + rx * math.cos(a), cy + ry * math.sin(a))
+        if prev:
+            line(int(prev[0]), int(prev[1]), int(pt[0]), int(pt[1]), width, c)
+        prev = pt
+
+
+def paw(cx, cy, r):
+    ellipse(cx, cy, r, int(r * 0.8), SOIL)
+    for dx, dy in ((-1.1, -1.2), (-0.4, -1.55), (0.4, -1.55), (1.1, -1.2)):
+        ellipse(cx + dx * r, cy + dy * r, int(r * 0.42), int(r * 0.42), SOIL)
+
+
+def leaf(cx, cy, size, flip=1):
+    polygon([(cx, cy), (cx + flip * size * 7 // 10, cy - size * 55 // 100),
+             (cx + flip * size * 3 // 2, cy - size * 35 // 100),
+             (cx + flip * size * 4 // 5, cy + size // 4)], LEAF)
+    line(cx, cy, cx + flip * size * 3 // 2, cy - size // 3, 4, LEAF_D)
+
+
+def save_png(path):
+    raw = b"".join(b"\x00" + bytes(px[y * W * 3:(y + 1) * W * 3])
+                   for y in range(H))
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(raw, 9)) +
+           chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
 
 
 def main() -> None:
-    img = Image.new("RGB", (W, H), WALL)
-    d = ImageDraw.Draw(img)
-    # wall stripes + skirting + floor boards
+    rect(0, 0, W, H, WALL)
     for x in range(0, 1024, 128):
-        d.rectangle(b(x, 0, x + 64, 700), fill=WALL2)
-    d.rectangle(b(0, 688, 1024, 716), fill=(255, 248, 232))
-    d.rectangle(b(0, 716, 1024, 1024), fill=FLOOR)
+        rect(x, 0, x + 64, 700, WALL2)
+    rect(0, 688, 1024, 716, (255, 248, 232))
+    rect(0, 716, 1024, 1024, FLOOR)
     for y in (772, 838, 912):
-        d.line([p(0, y), p(1024, y)], fill=FLOOR2, width=5 * S)
-    for x, y in ((180, 716), (560, 772), (860, 838), (300, 912), (720, 912)):
-        d.line([p(x, y), p(x, y + 62)], fill=FLOOR2, width=5 * S)
-    # picture frame on wall, slightly crooked
-    d.polygon([p(742, 92), p(952, 116), p(936, 300), p(726, 276)], fill=(120, 82, 52))
-    d.polygon([p(762, 114), p(930, 134), p(918, 280), p(750, 260)], fill=(196, 226, 232))
-    d.ellipse(b(800, 150, 856, 206), fill=(250, 204, 84))
-    d.polygon([p(752, 258), p(830, 196), p(884, 258)], fill=(110, 168, 110))
-    d.polygon([p(838, 258), p(892, 214), p(916, 258)], fill=(84, 144, 92))
+        rect(0, y, 1024, y + 5, FLOOR2)
+    # crooked picture frame
+    polygon([(742, 92), (952, 116), (936, 300), (726, 276)], (120, 82, 52))
+    polygon([(762, 114), (930, 134), (918, 280), (750, 260)], (196, 226, 232))
+    ellipse(828, 178, 28, 28, (250, 204, 84))
+    polygon([(752, 258), (830, 196), (884, 258)], (110, 168, 110))
+    polygon([(838, 258), (892, 214), (916, 258)], (84, 144, 92))
     # rug
-    d.ellipse(b(96, 742, 928, 990), fill=RUG)
-    d.ellipse(b(140, 766, 884, 966), fill=RUG2)
-    d.ellipse(b(190, 788, 834, 944), fill=RUG)
-    # spilled soil mound + tipped pot (left)
-    d.ellipse(b(120, 806, 420, 892), fill=SOIL)
-    d.ellipse(b(170, 786, 380, 858), fill=(100, 68, 42))
-    for x, y, r in ((210, 822, 12), (300, 846, 10), (350, 818, 9), (255, 800, 8)):
-        d.ellipse(b(x - r, y - r, x + r, y + r), fill=(64, 42, 26))
-    d.polygon([p(96, 700), p(212, 742), p(196, 842), p(84, 806)], fill=POT)
-    d.polygon([p(96, 700), p(212, 742), p(206, 772), p(92, 732)], fill=POT_D)
-    d.ellipse(b(58, 682, 138, 826), fill=POT_D)
-    d.ellipse(b(76, 700, 124, 808), fill=(96, 44, 30))
-    d.line([p(108, 730), p(150, 790), p(138, 828)], fill=POT_D, width=6 * S)
-    # fallen plant, leaves splayed on the soil
-    d.line([p(240, 800), p(330, 742)], fill=LEAF_D, width=8 * S)
-    d.line([p(260, 792), p(300, 716)], fill=LEAF_D, width=7 * S)
-    leaf(d, 322, 748, 62, 1)
-    leaf(d, 292, 724, 54, -1)
-    leaf(d, 348, 792, 48, 1)
-    leaf(d, 226, 768, 44, -1)
-    # muddy pawprint trail: pot -> cat, dead straight, alternating
-    for cx, cy, r in ((392, 872, 17), (452, 838, 17), (512, 876, 17),
-                      (566, 840, 17), (612, 872, 16)):
-        paw(d, cx, cy, r)
-    # tail curled neatly around the side
-    d.arc(b(560, 690, 902, 930), 300, 150, fill=FUR_D, width=52 * S)
-    d.arc(b(560, 690, 902, 930), 300, 150, fill=FUR, width=38 * S)
-    for a in (330, 15, 55):
-        pass
-    # body: prim seated pear
-    d.ellipse(b(596, 470, 876, 902), fill=FUR)
-    d.ellipse(b(652, 560, 820, 880), fill=CREAM)
-    # haunches
-    d.ellipse(b(578, 720, 712, 902), fill=FUR)
-    d.ellipse(b(762, 720, 896, 902), fill=FUR)
-    d.arc(b(600, 748, 700, 886), 90, 270, fill=FUR_D, width=6 * S)
-    d.arc(b(774, 748, 874, 886), 270, 90, fill=FUR_D, width=6 * S)
-    # front legs straight down, paws together like a statue
-    d.rounded_rectangle(b(682, 640, 730, 884), radius=22 * S, fill=FUR)
-    d.rounded_rectangle(b(742, 640, 790, 884), radius=22 * S, fill=FUR)
-    d.ellipse(b(672, 852, 738, 902), fill=CREAM)
-    d.ellipse(b(734, 852, 800, 902), fill=CREAM)
-    for x in (694, 716, 756, 778):
-        d.line([p(x, 874), p(x, 896)], fill=FUR_D, width=4 * S)
-    # one front paw is muddy -- the smoking gun
-    d.ellipse(b(676, 862, 734, 900), fill=SOIL)
+    ellipse(512, 866, 416, 124, RUG)
+    ellipse(512, 866, 372, 100, RUG2)
+    ellipse(512, 866, 322, 78, RUG)
+    # spilled soil + tipped pot + fallen plant
+    ellipse(270, 849, 150, 43, SOIL)
+    ellipse(275, 822, 105, 36, (100, 68, 42))
+    polygon([(96, 700), (212, 742), (196, 842), (84, 806)], POT)
+    polygon([(96, 700), (212, 742), (206, 772), (92, 732)], POT_D)
+    ellipse(98, 754, 40, 72, POT_D)
+    ellipse(100, 754, 24, 54, (96, 44, 30))
+    line(240, 800, 330, 742, 8, LEAF_D)
+    line(260, 792, 300, 716, 7, LEAF_D)
+    leaf(322, 748, 62)
+    leaf(292, 724, 54, -1)
+    leaf(348, 792, 48)
+    leaf(226, 768, 44, -1)
+    # muddy pawprint trail, pot to cat
+    for cx, cy in ((392, 872), (452, 838), (512, 876), (566, 840), (612, 872)):
+        paw(cx, cy, 17)
+    # tail curled round the side
+    arc(731, 810, 171, 120, 200, 40, 40, FUR)
+    arc(731, 810, 171, 120, 200, 40, 12, FUR_D)
+    # prim seated body
+    ellipse(736, 686, 140, 216, FUR)
+    ellipse(736, 720, 84, 160, CREAM)
+    ellipse(645, 811, 67, 91, FUR)
+    ellipse(829, 811, 67, 91, FUR)
+    arc(650, 817, 50, 69, 90, 270, 6, FUR_D)
+    arc(824, 817, 50, 69, -90, 90, 6, FUR_D)
+    rect(682, 640, 730, 884, FUR)
+    rect(742, 640, 790, 884, FUR)
+    ellipse(706, 640, 24, 24, FUR)
+    ellipse(766, 640, 24, 24, FUR)
+    ellipse(705, 877, 33, 25, CREAM)
+    ellipse(767, 877, 33, 25, CREAM)
+    for x in (756, 778):
+        line(x, 874, x, 896, 4, FUR_D)
+    ellipse(705, 881, 29, 19, SOIL)  # the muddy paw: smoking gun
     for x in (694, 716):
-        d.line([p(x, 876), p(x, 896)], fill=(64, 42, 26), width=4 * S)
-    # chest stripes
+        line(x, 876, x, 896, 4, (64, 42, 26))
     for y in (600, 640):
-        d.arc(b(700, y - 26, 772, y + 26), 20, 160, fill=FUR_D, width=7 * S)
+        arc(736, y, 36, 26, 20, 160, 7, FUR_D)
     # head, chin up
-    d.polygon([p(622, 330), p(648, 196), p(730, 282)], fill=FUR)
-    d.polygon([p(850, 330), p(824, 196), p(742, 282)], fill=FUR)
-    d.polygon([p(640, 312), p(654, 232), p(706, 284)], fill=PINK)
-    d.polygon([p(832, 312), p(818, 232), p(766, 284)], fill=PINK)
-    d.ellipse(b(596, 262, 876, 552), fill=FUR)
-    d.ellipse(b(660, 404, 812, 548), fill=CREAM)
-    # forehead stripes
+    polygon([(622, 330), (648, 196), (730, 282)], FUR)
+    polygon([(850, 330), (824, 196), (742, 282)], FUR)
+    polygon([(640, 312), (654, 232), (706, 284)], PINK)
+    polygon([(832, 312), (818, 232), (766, 284)], PINK)
+    ellipse(736, 407, 140, 145, FUR)
+    ellipse(736, 476, 76, 72, CREAM)
     for x in (700, 736, 772):
-        d.line([p(x, 282), p(x, 330)], fill=FUR_D, width=9 * S)
-    for x, y in ((618, 396), (622, 440), (854, 396), (850, 440)):
-        d.line([p(x, y), p(x + (34 if x < 736 else -34), y + 8)],
-               fill=FUR_D, width=8 * S)
-    # serene closed eyes, raised brows of pure innocence
-    d.arc(b(648, 356, 716, 412), 15, 165, fill=INK, width=8 * S)
-    d.arc(b(756, 356, 824, 412), 15, 165, fill=INK, width=8 * S)
-    d.arc(b(654, 330, 710, 366), 200, 340, fill=FUR_D, width=6 * S)
-    d.arc(b(762, 330, 818, 366), 200, 340, fill=FUR_D, width=6 * S)
-    # nose + tiny smug mouth
-    d.polygon([p(720, 446), p(752, 446), p(736, 466)], fill=(214, 96, 110))
-    d.arc(b(704, 452, 738, 490), 10, 130, fill=INK, width=6 * S)
-    d.arc(b(734, 452, 768, 490), 50, 170, fill=INK, width=6 * S)
-    # whiskers, perfectly tidy
+        line(x, 282, x, 330, 9, FUR_D)
+    for x, y, dx in ((618, 396, 34), (622, 440, 34), (854, 396, -34),
+                     (850, 440, -34)):
+        line(x, y, x + dx, y + 8, 8, FUR_D)
+    arc(682, 384, 34, 28, 15, 165, 8, INK)   # serene closed eyes
+    arc(790, 384, 34, 28, 15, 165, 8, INK)
+    arc(682, 348, 28, 18, 200, 340, 6, FUR_D)  # innocent brows
+    arc(790, 348, 28, 18, 200, 340, 6, FUR_D)
+    polygon([(720, 446), (752, 446), (736, 466)], (214, 96, 110))
+    arc(721, 471, 17, 19, 10, 130, 6, INK)
+    arc(751, 471, 17, 19, 50, 170, 6, INK)
     for x0, y0, x1, y1 in ((660, 452, 548, 432), (660, 472, 552, 478),
                            (812, 452, 924, 432), (812, 472, 920, 478)):
-        d.line([p(x0, y0), p(x1, y1)], fill=(255, 255, 255), width=5 * S)
-    d.ellipse(b(630, 446, 682, 478), fill=(250, 176, 150))
-    d.ellipse(b(790, 446, 842, 478), fill=(250, 176, 150))
-    # the leaf still stuck to its ear
-    leaf(d, 806, 232, 58, 1)
-    # a halo of pure innocence, worn without a hint of irony
-    d.ellipse(b(656, 138, 816, 190), outline=(246, 196, 64), width=13 * S)
-    d.ellipse(b(656, 138, 816, 190), outline=(252, 222, 120), width=5 * S)
-    img = img.resize((1024, 1024), Image.LANCZOS)
+        line(x0, y0, x1, y1, 5, (255, 255, 255))
+    ellipse(656, 462, 26, 16, (250, 176, 150))
+    ellipse(816, 462, 26, 16, (250, 176, 150))
+    leaf(806, 232, 58)  # still stuck to its ear
+    ring(736, 164, 80, 26, 8, GOLD)  # halo of pure innocence
+    for sx, sy in ((620, 150), (856, 128), (640, 210)):  # innocent sparkles
+        line(sx - 12, sy, sx + 12, sy, 5, GOLD)
+        line(sx, sy - 12, sx, sy + 12, 5, GOLD)
     os.makedirs("/output", exist_ok=True)
-    img.save("/output/entry.png", optimize=True)
+    save_png("/output/entry.png")
 
 
 if __name__ == "__main__":

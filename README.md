@@ -12,7 +12,7 @@ A ginger cat sits in perfect, prim composure — eyes shut, paws together, chin 
 python3 main.py
 ```
 
-`main.py` draws the scene procedurally with Pillow at 2x, downscales, and writes a deterministic 1024×1024 PNG to `/output/entry.png`.
+`main.py` draws the scene procedurally with a pure-standard-library rasterizer and PNG encoder, writing a deterministic 1024×1024 PNG to `/output/entry.png`.
 
 ## About
 
